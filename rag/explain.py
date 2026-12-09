@@ -4,7 +4,7 @@ Explanation logic for the RAG pipeline.
 Three functions, one per concept:
   - sentence_relevance()   - 2: answers which sentences in a chunk are most relevant
   - keyword_overlap()      - 3: answers what terms connect query and chunk
-  - build_umap_projection() - 1: projects all embeddings to 2D
+  - build_pca_projection() - 1: projects all embeddings to 2D
 """
 
 import re
@@ -85,31 +85,44 @@ def keyword_overlap(query: str, chunk_text: str, min_len: int = 4) -> list[str]:
 
     return sorted(tokenize(query) & tokenize(chunk_text))
 
-# 1 — Embedding space (UMAP projection)
+# 1 — Embedding space (PCA projection)
 
-def build_umap_projection(embeddings: np.ndarray):
-    """
-    Fit a UMAP reducer on a matrix of embeddings and returns reducer, 2D coordinates
-    Cached by caller (e.g. @st.cache_resource)
-    """
-    import umap  # lazy import — only needed when function is called
+def _l2_normalize(mat: np.ndarray) -> np.ndarray:
+    """Row-wise L2 normalisation so a linear projection reflects cosine geometry."""
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return mat / norms
 
-    n = len(embeddings)
-    reducer = umap.UMAP(
-        n_components=2,
-        n_neighbors=min(15, n - 1),
-        min_dist=0.1,
-        metric="cosine",
-        init="random",   # avoids eigenvector solver failure on small/similar datasets
-        random_state=42,
-    )
-    coords = reducer.fit_transform(embeddings)
+
+def build_pca_projection(embeddings: np.ndarray):
+    """
+    Fit a 2-D PCA on a matrix of embeddings; returns (reducer, coords).
+
+    PCA replaces UMAP here: it is deterministic and has no expensive
+    neighbour-graph / numba step, so it keeps cold-start CPU low on Streamlit
+    Community Cloud (UMAP recomputed on every boot was triggering CPU throttling).
+    It needs only scikit-learn, which sentence-transformers already pulls in,
+    instead of umap-learn + numba. Rows are L2-normalised first so the linear
+    projection reflects the embedding model's cosine geometry.
+    Cached by caller (e.g. @st.cache_resource).
+    """
+    from sklearn.decomposition import PCA
+
+    X = _l2_normalize(np.asarray(embeddings, dtype=np.float32))
+    n_components = 2 if min(X.shape) >= 2 else 1
+    reducer = PCA(n_components=n_components, random_state=42)
+    coords = reducer.fit_transform(X)
+    if coords.shape[1] == 1:  # degenerate corpus — pad so 2-D plotting still works
+        coords = np.hstack([coords, np.zeros((len(coords), 1), dtype=coords.dtype)])
     return reducer, coords
 
 
 def project_query(query: str, model: SentenceTransformer, reducer) -> np.ndarray:
     """
-    Embed a query and project it into the fitted UMAP, returns am array of 2D coordinates
+    Embed a query and project it into the fitted PCA; returns its 2D coordinates.
     """
     emb = model.encode(query, normalize_embeddings=True)
-    return reducer.transform([emb])[0]
+    coord = reducer.transform(_l2_normalize(np.asarray([emb], dtype=np.float32)))[0]
+    if coord.shape[0] == 1:  # reducer fitted with a single component
+        coord = np.array([coord[0], 0.0], dtype=coord.dtype)
+    return coord

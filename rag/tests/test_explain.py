@@ -1,4 +1,13 @@
-from explain import heatmap_html, keyword_overlap, sentence_relevance
+import numpy as np
+
+from explain import (
+    _l2_normalize,
+    build_pca_projection,
+    heatmap_html,
+    keyword_overlap,
+    project_query,
+    sentence_relevance,
+)
 
 # sentence_relevance()
 class TestSentenceRelevance:
@@ -159,3 +168,91 @@ class TestKeywordOverlap:
     def test_returns_list(self):
         result = keyword_overlap("test query here", "test chunk text here")
         assert isinstance(result, list)
+
+# _l2_normalize()
+
+class TestL2Normalize:
+
+    def test_rows_have_unit_norm(self):
+        mat = np.array([[3.0, 4.0], [1.0, 0.0], [0.0, 5.0]], dtype=np.float32)
+        out = _l2_normalize(mat)
+        assert np.allclose(np.linalg.norm(out, axis=1), 1.0)
+
+    def test_zero_row_does_not_divide_by_zero(self):
+        """A zero vector must stay zero, not become NaN/inf."""
+        mat = np.array([[0.0, 0.0], [3.0, 4.0]], dtype=np.float32)
+        out = _l2_normalize(mat)
+        assert np.all(np.isfinite(out))
+        assert np.allclose(out[0], 0.0)
+
+    def test_does_not_mutate_input(self):
+        mat = np.array([[3.0, 4.0]], dtype=np.float32)
+        before = mat.copy()
+        _l2_normalize(mat)
+        assert np.array_equal(mat, before)
+
+# build_pca_projection()
+
+class TestBuildPcaProjection:
+
+    @staticmethod
+    def _random_embeddings(n=50, dim=32, seed=0):
+        rng = np.random.default_rng(seed)
+        return rng.standard_normal((n, dim)).astype(np.float32)
+
+    def test_coords_are_2d(self):
+        embs = self._random_embeddings()
+        _, coords = build_pca_projection(embs)
+        assert coords.shape == (len(embs), 2)
+
+    def test_is_deterministic(self):
+        """PCA (unlike UMAP) is deterministic: identical input -> identical output."""
+        embs = self._random_embeddings()
+        _, c1 = build_pca_projection(embs)
+        _, c2 = build_pca_projection(embs)
+        assert np.allclose(c1, c2)
+
+    def test_reducer_transforms_new_points_to_2d(self):
+        embs = self._random_embeddings()
+        reducer, _ = build_pca_projection(embs)
+        new = _l2_normalize(self._random_embeddings(n=3, dim=embs.shape[1], seed=9))
+        assert reducer.transform(new).shape == (3, 2)
+
+    def test_single_feature_is_padded_to_2d(self):
+        """A degenerate 1-component fit is padded so 2-D plotting still works."""
+        embs = np.array([[1.0], [-2.0], [3.0], [-4.0]], dtype=np.float32)
+        _, coords = build_pca_projection(embs)
+        assert coords.shape == (4, 2)
+        assert np.allclose(coords[:, 1], 0.0)
+
+# project_query()
+
+class TestProjectQuery:
+
+    @staticmethod
+    def _fitted_reducer(embed_model, n=30, seed=0):
+        dim = embed_model.get_sentence_embedding_dimension()
+        rng = np.random.default_rng(seed)
+        embs = rng.standard_normal((n, dim)).astype(np.float32)
+        return build_pca_projection(embs)
+
+    def test_returns_single_2d_coordinate(self, embed_model):
+        reducer, _ = self._fitted_reducer(embed_model)
+        coord = project_query("How does CRP differ from LRP?", embed_model, reducer)
+        assert coord.shape == (2,)
+        assert np.all(np.isfinite(coord))
+
+    def test_same_query_projects_identically(self, embed_model):
+        """Deterministic end to end: same query + same reducer -> same point."""
+        reducer, _ = self._fitted_reducer(embed_model)
+        c1 = project_query("concept relevance propagation", embed_model, reducer)
+        c2 = project_query("concept relevance propagation", embed_model, reducer)
+        assert np.allclose(c1, c2)
+
+    def test_projection_lands_near_the_fitted_cloud(self, embed_model):
+        """A projected query falls within a generous margin of the training span."""
+        reducer, coords = self._fitted_reducer(embed_model, n=50)
+        coord = project_query("some text about neural network concepts", embed_model, reducer)
+        span = coords.max(axis=0) - coords.min(axis=0) + 1e-6
+        assert np.all(coord >= coords.min(axis=0) - 5 * span)
+        assert np.all(coord <= coords.max(axis=0) + 5 * span)
