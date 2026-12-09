@@ -2,8 +2,18 @@
 RAG pipeline: index building, loading, and querying
 
 LLM selection (checked in order):
-  1. GROQ_API_KEY env var / st.secrets 
+  1. GROQ_API_KEY env var / st.secrets
   2. fallback: Ollama (local)
+
+Memory notes (Streamlit Community Cloud):
+  - The ChromaDB index is committed to the repo under ``chroma_db/`` and loaded
+    from disk at startup. It is NOT rebuilt on every restart, so there is no
+    embedding spike on boot. Rebuild only happens if the committed index is
+    missing/empty (see ``build_or_load_index``), and even then it is done in
+    small batches to cap peak memory.
+  - Chroma's default (ONNX) embedding function is never used: embeddings come
+    from LlamaIndex, so ``onnxruntime`` is intentionally not a dependency.
+  - Chroma telemetry (posthog) is disabled.
 """
 
 import os
@@ -11,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 import chromadb
+from chromadb.config import Settings as ChromaSettings
 import fitz  # pymupdf
 from llama_index.core import (Document, Settings, StorageContext, VectorStoreIndex)
 from llama_index.core.node_parser import SentenceSplitter
@@ -27,7 +38,14 @@ OLLAMA_MODEL = "llama3.2"
 CHUNK_SIZE = 512
 CHUNK_OVERLAP = 50
 
-# Papers to auto-download when not present locally (all open access)
+# Nodes are embedded and inserted in batches of this size so that the whole
+# corpus is never embedded in one shot (keeps peak RAM low on a rebuild).
+INSERT_BATCH_SIZE = 64
+
+# Papers to auto-download ONLY when the papers dir is completely empty
+# (e.g. a fresh checkout without the committed PDFs). When the repo already
+# ships PDFs in ``papers/`` these are skipped, so papers are never indexed
+# twice under two different file names.
 REMOTE_PAPERS = {
     # Core: CRP — the central method of this project
     "crp_achtibat_2022.pdf": "https://arxiv.org/pdf/2206.03208",
@@ -45,13 +63,21 @@ REMOTE_PAPERS = {
 }
 
 
+def _chroma_client(chroma_dir: Path) -> "chromadb.ClientAPI":
+    """Persistent Chroma client with telemetry off."""
+    return chromadb.PersistentClient(
+        path=str(chroma_dir),
+        settings=ChromaSettings(anonymized_telemetry=False),
+    )
+
+
 def load_pdfs(papers_dir: Path) -> list[Document]:
     """
     Load PDFs using PyMuPDF (fitz) instead of pypdf, as it correctly decodes font encodings in LaTeX-compiled PDFs,
     where pypdf often returns binary garbage
     """
     documents = []
-    pdf_files = list(papers_dir.glob("*.pdf"))
+    pdf_files = sorted(papers_dir.glob("*.pdf"))
     if not pdf_files:
         raise FileNotFoundError(f"No PDFs found in {papers_dir}.")
 
@@ -75,9 +101,17 @@ def load_pdfs(papers_dir: Path) -> list[Document]:
 
 def ensure_papers(papers_dir: Path = PAPERS_DIR) -> None:
     """
-    Download remote papers into papers_dir if they are not already present, only fetches files listed in REMOTE_PAPERS
+    Make sure some papers exist locally.
+
+    If ``papers_dir`` already contains any PDF (the repo ships them), do
+    nothing — this avoids downloading the same papers a second time under
+    different names and indexing them twice. Only when the dir is empty do we
+    fetch the open-access copies listed in REMOTE_PAPERS.
     """
     papers_dir.mkdir(parents=True, exist_ok=True)
+    if any(papers_dir.glob("*.pdf")):
+        return
+
     for filename, url in REMOTE_PAPERS.items():
         dest = papers_dir / filename
         if not dest.exists():
@@ -109,12 +143,15 @@ def configure_settings(
 
 
 def build_or_load_index(
-    papers_dir: Path = PAPERS_DIR, chroma_dir: Path = CHROMA_DIR, 
+    papers_dir: Path = PAPERS_DIR, chroma_dir: Path = CHROMA_DIR,
     collection_name: str = COLLECTION_NAME, force_rebuild: bool = False ):
     """
-    Load the existing ChromaDB index or build from scratch if empty, returns (index, chroma_collection)
+    Load the existing ChromaDB index or build from scratch if empty, returns (index, chroma_collection).
+
+    A build embeds + inserts nodes in batches of INSERT_BATCH_SIZE to keep peak
+    memory low; normally the committed index is loaded and nothing is embedded.
     """
-    chroma_client = chromadb.PersistentClient(path=str(chroma_dir))
+    chroma_client = _chroma_client(chroma_dir)
     chroma_collection = chroma_client.get_or_create_collection(collection_name)
     vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
@@ -131,7 +168,11 @@ def build_or_load_index(
         splitter = SentenceSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
         nodes = splitter.get_nodes_from_documents(documents)
 
-        index = VectorStoreIndex(nodes, storage_context=storage_context)
+        # Start empty, then insert in batches so we never embed the whole
+        # corpus at once (this is what used to blow the memory budget).
+        index = VectorStoreIndex(nodes=[], storage_context=storage_context)
+        for start in range(0, len(nodes), INSERT_BATCH_SIZE):
+            index.insert_nodes(nodes[start:start + INSERT_BATCH_SIZE])
     else:
         index = VectorStoreIndex.from_vector_store(vector_store, storage_context=storage_context)
 
@@ -142,3 +183,16 @@ def query(index: VectorStoreIndex, question: str, top_k: int = 5):
     """Run a RAG query, returns a LlamaIndex Response obj"""
     engine = index.as_query_engine(similarity_top_k=top_k)
     return engine.query(question)
+
+
+if __name__ == "__main__":
+    # Offline index builder — run this locally to (re)generate chroma_db/,
+    # which is then committed so the deployed app never rebuilds on restart.
+    #   python rag/pipeline.py
+    os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+    print("Loading embedding model…")
+    Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL_NAME)
+    ensure_papers()
+    print("Building index (batched)…")
+    _, collection = build_or_load_index(force_rebuild=True)
+    print(f"Done. {collection.count()} chunks indexed into {CHROMA_DIR}")
