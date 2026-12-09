@@ -17,6 +17,8 @@ Memory notes (Streamlit Community Cloud):
 """
 
 import os
+import shutil
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -73,6 +75,51 @@ def _chroma_client(chroma_dir: Path) -> "chromadb.ClientAPI":
         path=str(chroma_dir),
         settings=ChromaSettings(anonymized_telemetry=False),
     )
+
+
+def _runtime_chroma_dir() -> Path:
+    """
+    Writable, per-container working directory for the Chroma store.
+
+    Chroma MUTATES its store on open (migrations, WAL). If we pointed it at the
+    git-tracked committed index, that would dirty the working tree; after a
+    redeploy's `git` sync the collection can then read back empty and the app
+    would wastefully rebuild (re-embed) on every boot. So we keep the committed
+    index read-only and run Chroma against a writable copy instead. Override
+    with CHROMA_RUNTIME_DIR if /tmp is not usable.
+    """
+    override = os.getenv("CHROMA_RUNTIME_DIR")
+    return Path(override) if override else Path(tempfile.gettempdir()) / "xai_chroma_db"
+
+
+def _ensure_nltk() -> None:
+    """
+    Make the NLTK corpora llama-index's SentenceSplitter needs
+    (`punkt`/`punkt_tab` + `stopwords`) available in a PRIVATE directory.
+
+    Newer NLTK refuses to auto-download into llama-index's world-writable
+    bundled cache, so an index (re)build would otherwise raise LookupError.
+    Only needed when a rebuild happens; loading the committed index does not
+    touch NLTK.
+    """
+    try:
+        import nltk
+    except Exception:
+        return
+    data_dir = Path.home() / "nltk_data"
+    try:
+        data_dir.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        data_dir = Path(tempfile.gettempdir()) / "nltk_data"
+        data_dir.mkdir(mode=0o700, exist_ok=True)
+    os.environ.setdefault("NLTK_DATA", str(data_dir))
+    if str(data_dir) not in nltk.data.path:
+        nltk.data.path.insert(0, str(data_dir))
+    for pkg in ("stopwords", "punkt", "punkt_tab"):
+        try:
+            nltk.download(pkg, download_dir=str(data_dir), quiet=True)
+        except Exception:
+            pass
 
 
 def load_pdfs(papers_dir: Path) -> list[Document]:
@@ -148,14 +195,29 @@ def configure_settings(
 
 def build_or_load_index(
     papers_dir: Path = PAPERS_DIR, chroma_dir: Path = CHROMA_DIR,
-    collection_name: str = COLLECTION_NAME, force_rebuild: bool = False ):
+    collection_name: str = COLLECTION_NAME, force_rebuild: bool = False,
+    in_place: bool = False ):
     """
-    Load the existing ChromaDB index or build from scratch if empty, returns (index, chroma_collection).
+    Load the committed ChromaDB index, or build from scratch if it is empty;
+    returns (index, chroma_collection).
+
+    By default the committed index at ``chroma_dir`` is copied into a writable
+    per-container directory and Chroma runs against the copy, so the tracked
+    files are never mutated (see _runtime_chroma_dir). Pass ``in_place=True``
+    (the offline builder does) to read/write ``chroma_dir`` directly.
 
     A build embeds + inserts nodes in batches of INSERT_BATCH_SIZE to keep peak
     memory low; normally the committed index is loaded and nothing is embedded.
     """
-    chroma_client = _chroma_client(chroma_dir)
+    if in_place:
+        work_dir = chroma_dir
+    else:
+        work_dir = _runtime_chroma_dir()
+        committed_ok = chroma_dir.exists() and any(chroma_dir.glob("*.sqlite3"))
+        if not force_rebuild and committed_ok and not work_dir.exists():
+            shutil.copytree(chroma_dir, work_dir)
+
+    chroma_client = _chroma_client(work_dir)
     chroma_collection = chroma_client.get_or_create_collection(collection_name)
     vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
@@ -167,6 +229,7 @@ def build_or_load_index(
             vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
             storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
+        _ensure_nltk()  # SentenceSplitter tokenization needs NLTK data present
         documents = load_pdfs(papers_dir)
 
         splitter = SentenceSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
@@ -198,5 +261,5 @@ if __name__ == "__main__":
     Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL_NAME)
     ensure_papers()
     print("Building index (batched)…")
-    _, collection = build_or_load_index(force_rebuild=True)
+    _, collection = build_or_load_index(force_rebuild=True, in_place=True)
     print(f"Done. {collection.count()} chunks indexed into {CHROMA_DIR}")
