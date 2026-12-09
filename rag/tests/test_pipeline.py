@@ -140,3 +140,69 @@ class TestChunking:
         for node in nodes:
             assert "file_name" in node.metadata
             assert node.metadata["file_name"] == "meta.pdf"
+
+# Groq model selection
+
+class TestPickGroqModel:
+    # A key scoped like the deployed one: has gpt-oss, not llama-3.3-70b.
+    KEY_MODELS = [
+        "allam-2-7b", "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+        "openai/gpt-oss-safeguard-20b", "qwen/qwen3.8-27b", "whisper-large-v3",
+    ]
+
+    class _Resp:
+        def __init__(self, payload=b"", status=200):
+            self._payload, self.status = payload, status
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _patch_groq(self, monkeypatch, models_ok=True, callable_models=None):
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+        allowed = set(self.KEY_MODELS if callable_models is None else callable_models)
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/models"):
+                if not models_ok:
+                    raise urllib.error.URLError("unreachable")
+                body = json.dumps({"data": [{"id": m} for m in self.KEY_MODELS]}).encode()
+                return self._Resp(body)
+            # chat completion probe
+            model = json.loads(req.data)["model"]
+            if model in allowed:
+                return self._Resp(json.dumps({"choices": [{}]}).encode(), 200)
+            raise urllib.error.HTTPError(req.full_url, 404, "model_not_found", {}, io.BytesIO(b"{}"))
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    def test_picks_preferred_callable_model(self, monkeypatch):
+        from pipeline import _pick_groq_model
+        self._patch_groq(monkeypatch)
+        assert _pick_groq_model("gsk_test") == "openai/gpt-oss-120b"
+
+    def test_falls_back_to_default_when_listing_unreachable(self, monkeypatch):
+        """If /models can't be reached here, return the broadly-callable default."""
+        from pipeline import GROQ_MODEL_DEFAULT, _pick_groq_model
+        self._patch_groq(monkeypatch, models_ok=False)
+        assert _pick_groq_model("gsk_test") == GROQ_MODEL_DEFAULT
+
+    def test_skips_listed_but_uncallable_model(self, monkeypatch):
+        """A model Groq lists but 404s on must be skipped by the access check."""
+        from pipeline import _pick_groq_model
+        self._patch_groq(monkeypatch, callable_models={"openai/gpt-oss-20b", "qwen/qwen3.8-27b"})
+        assert _pick_groq_model("gsk_test") == "openai/gpt-oss-20b"
+
+    def test_env_override_wins(self, monkeypatch):
+        from pipeline import _pick_groq_model
+        monkeypatch.setenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+        self._patch_groq(monkeypatch)
+        assert _pick_groq_model("gsk_test") == "qwen/qwen3.8-27b"

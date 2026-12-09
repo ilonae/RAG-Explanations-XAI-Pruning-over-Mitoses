@@ -36,23 +36,31 @@ CHROMA_DIR = Path(__file__).parent / "chroma_db"
 COLLECTION_NAME = "xai_papers"
 
 EMBED_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-# Groq keeps retiring/renaming models (it dropped "llama-3.1-8b-instant" on
-# 2026-08-16), and NOT every API key can call every documented model — some
-# keys 404 on the gpt-oss models, for instance. So rather than hard-code one id
-# that may not exist for a given key, we ask Groq at startup which models THIS
-# key can actually call and pick the best available (see _pick_groq_model).
-# This self-heals through model churn. A GROQ_MODEL env var/secret still forces
-# a specific model and skips the lookup.
+# Groq keeps retiring/renaming models, and NOT every API key can call every
+# documented model — many keys are scoped to a subset (e.g. only the gpt-oss
+# family), and Groq's /models listing can even report a model the key still
+# cannot invoke (which then 404s at query time). So at startup we pick the best
+# model this key can ACTUALLY call, verifying with a tiny real request (see
+# _pick_groq_model). A GROQ_MODEL env var/secret forces a specific model and
+# skips the probing.
 # See https://console.groq.com/docs/models and /docs/deprecations
-GROQ_MODEL_DEFAULT = "llama-3.3-70b-versatile"  # fallback if the lookup fails
-# Preferred chat models, best first; the first one the key can call wins.
+#
+# Fallback used only when the live check can't run (e.g. the server can't reach
+# Groq's /models from here). It must be broadly callable across keys — gpt-oss-20b
+# is the safe, widely-available choice.
+GROQ_MODEL_DEFAULT = "openai/gpt-oss-20b"
+# Preferred chat models, best first; the first one the key can actually CALL
+# wins. gpt-oss leads because it is the most broadly available family (and the
+# one many restricted keys are limited to); llama/qwen/gemma follow for keys
+# that have them.
 GROQ_MODEL_PREFERENCE = (
-    "llama-3.3-70b-versatile",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "mixtral-8x7b-32768",
+    "qwen/qwen3.8-27b",
     "gemma2-9b-it",
+    "mixtral-8x7b-32768",
 )
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 CHUNK_SIZE = 512
@@ -185,20 +193,52 @@ def ensure_papers(papers_dir: Path = PAPERS_DIR) -> None:
             print(f"  Saved to {dest}")
 
 
+def _groq_can_call(api_key: str, model: str) -> bool:
+    """
+    True if a minimal chat completion with ``model`` succeeds for ``api_key``.
+
+    Groq's /models listing is not a reliable access check — it can include a
+    model the key is not allowed to invoke (which then 404s at query time). The
+    only trustworthy test is a real request, so we send a 1-token completion and
+    check for a 2xx.
+    """
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=body,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
 def _pick_groq_model(api_key: str) -> str:
     """
     Choose a Groq chat model that ``api_key`` can actually call.
 
-    Groq churns its catalog and gates some models per key/tier, so a hard-coded
-    id can 404 even when it is a valid, documented model. We ask Groq which
-    models this key may use and return the first match from
-    ``GROQ_MODEL_PREFERENCE`` (then any non-audio model), falling back to
-    ``GROQ_MODEL_DEFAULT`` if the lookup fails. A ``GROQ_MODEL`` override wins
-    outright and skips the request.
+    Groq gates models per key/tier, and its /models listing can even include a
+    model the key cannot invoke (which then 404s at query time). So, when we can
+    reach the listing, we try the preferred-and-listed models first (then any
+    other listed chat model) and return the first that a real 1-token request
+    confirms is callable. If the listing is unreachable from here, we return the
+    broadly-available ``GROQ_MODEL_DEFAULT`` and let the actual LLM client (a
+    different HTTP stack) make the call. A ``GROQ_MODEL`` override wins outright.
     """
     override = os.getenv("GROQ_MODEL")
     if override:
         return override.strip()
+
+    # Models Groq reports for this key (listing is key-scoped, but being listed
+    # does not guarantee being callable — see _groq_can_call).
+    available: set[str] = set()
     try:
         req = urllib.request.Request(
             "https://api.groq.com/openai/v1/models",
@@ -206,19 +246,30 @@ def _pick_groq_model(api_key: str) -> str:
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.load(resp)
-        available = {m.get("id") for m in data.get("data", [])}
+        available = {m.get("id") for m in data.get("data", []) if m.get("id")}
     except Exception:
+        available = set()
+
+    if not available:
+        # Can't reach Groq's listing from here; don't hammer chat probes that
+        # would fail the same way (slowly). Hand back the safe default and let
+        # the real LLM client make the call.
         return GROQ_MODEL_DEFAULT
-    for model in GROQ_MODEL_PREFERENCE:
-        if model in available:
+
+    def _is_chat_model(mid: str) -> bool:
+        low = mid.lower()
+        return not any(
+            x in low for x in ("whisper", "tts", "guard", "embed", "prompt", "orpheus")
+        )
+
+    candidates = [m for m in GROQ_MODEL_PREFERENCE if m in available]
+    candidates += [m for m in sorted(available) if _is_chat_model(m) and m not in candidates]
+
+    for model in candidates[:6]:
+        if _groq_can_call(api_key, model):
             return model
-    # No preferred id present: take any text chat model the key exposes,
-    # skipping audio/moderation/embedding models.
-    for model in sorted(m for m in available if m):
-        low = model.lower()
-        if not any(x in low for x in ("whisper", "tts", "guard", "embed", "prompt")):
-            return model
-    return GROQ_MODEL_DEFAULT
+    # Listed chat models exist but none verified (unexpected); use the first.
+    return candidates[0] if candidates else GROQ_MODEL_DEFAULT
 
 
 def configure_settings(
