@@ -16,6 +16,7 @@ Memory notes (Streamlit Community Cloud):
   - Chroma telemetry (posthog) is disabled.
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -35,11 +36,24 @@ CHROMA_DIR = Path(__file__).parent / "chroma_db"
 COLLECTION_NAME = "xai_papers"
 
 EMBED_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-# Groq retired "llama-3.1-8b-instant" on 2026-08-16 (its queries 404). Default
-# to Groq's recommended replacement, and allow overriding via a GROQ_MODEL
-# secret/env var so future model churn needs no code change.
-# See https://console.groq.com/docs/deprecations
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+# Groq keeps retiring/renaming models (it dropped "llama-3.1-8b-instant" on
+# 2026-08-16), and NOT every API key can call every documented model — some
+# keys 404 on the gpt-oss models, for instance. So rather than hard-code one id
+# that may not exist for a given key, we ask Groq at startup which models THIS
+# key can actually call and pick the best available (see _pick_groq_model).
+# This self-heals through model churn. A GROQ_MODEL env var/secret still forces
+# a specific model and skips the lookup.
+# See https://console.groq.com/docs/models and /docs/deprecations
+GROQ_MODEL_DEFAULT = "llama-3.3-70b-versatile"  # fallback if the lookup fails
+# Preferred chat models, best first; the first one the key can call wins.
+GROQ_MODEL_PREFERENCE = (
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+)
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 CHUNK_SIZE = 512
 CHUNK_OVERLAP = 50
@@ -171,6 +185,42 @@ def ensure_papers(papers_dir: Path = PAPERS_DIR) -> None:
             print(f"  Saved to {dest}")
 
 
+def _pick_groq_model(api_key: str) -> str:
+    """
+    Choose a Groq chat model that ``api_key`` can actually call.
+
+    Groq churns its catalog and gates some models per key/tier, so a hard-coded
+    id can 404 even when it is a valid, documented model. We ask Groq which
+    models this key may use and return the first match from
+    ``GROQ_MODEL_PREFERENCE`` (then any non-audio model), falling back to
+    ``GROQ_MODEL_DEFAULT`` if the lookup fails. A ``GROQ_MODEL`` override wins
+    outright and skips the request.
+    """
+    override = os.getenv("GROQ_MODEL")
+    if override:
+        return override.strip()
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        available = {m.get("id") for m in data.get("data", [])}
+    except Exception:
+        return GROQ_MODEL_DEFAULT
+    for model in GROQ_MODEL_PREFERENCE:
+        if model in available:
+            return model
+    # No preferred id present: take any text chat model the key exposes,
+    # skipping audio/moderation/embedding models.
+    for model in sorted(m for m in available if m):
+        low = model.lower()
+        if not any(x in low for x in ("whisper", "tts", "guard", "embed", "prompt")):
+            return model
+    return GROQ_MODEL_DEFAULT
+
+
 def configure_settings(
     groq_api_key: str | None = None,
     embed_model_name: str = EMBED_MODEL_NAME,
@@ -183,7 +233,7 @@ def configure_settings(
     key = groq_api_key or os.getenv("GROQ_API_KEY")
     if key:
         from llama_index.llms.groq import Groq  # pip install llama-index-llms-groq
-        llm = Groq(model=GROQ_MODEL, api_key=key)
+        llm = Groq(model=_pick_groq_model(key), api_key=key)
     else:
         from llama_index.llms.ollama import Ollama
         llm = Ollama(model=OLLAMA_MODEL, request_timeout=120.0)
