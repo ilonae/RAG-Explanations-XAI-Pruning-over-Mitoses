@@ -3,6 +3,9 @@
 HTW Berlin · Master Applied Informatics · Ilona Eisenbraun · Oct 2022
 Full report: [`docs/ICW_report.pdf`](docs/ICW_report.pdf)
 
+This work builds on [CRP (Achtibat et al., Nature Machine Intelligence 2023)](https://www.nature.com/articles/s42256-023-00711-8), 
+to which I contributed as a co-author during my time at Fraunhofer HHI.
+
 ---
 
 ## XAI Paper Assistant — Live Demo
