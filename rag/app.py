@@ -3,11 +3,11 @@ Research Explanatory Assistant — Streamlit app
 
 Layout:
   Left panel  → query input · LLM answer · explanation cards (heatmap + keywords)
-  Right panel → UMAP embedding space
+  Right panel → PCA embedding space
 
 Memory budget (Streamlit Community Cloud ~1 GB):
   - Embedding model loaded ONCE via HuggingFaceEmbedding; reused for sentence scoring
-  - UMAP capped at MAX_UMAP_POINTS so we never load the full corpus into RAM
+  - PCA plot capped at MAX_PLOT_POINTS so we never load the full corpus into RAM
   - ChromaDB index stays on disk; only retrieved chunks are materialised
 """
 
@@ -19,16 +19,16 @@ import streamlit as st
 
 import pipeline as rag
 from explain import (
-    build_umap_projection,
+    build_pca_projection,
     heatmap_html,
     keyword_overlap,
     project_query,
     sentence_relevance,
 )
 
-# Maximum number of chunk embeddings loaded into memory for the UMAP plot.
+# Maximum number of chunk embeddings loaded into memory for the PCA plot.
 # The full index stays in ChromaDB on disk; only this many points are visualised.
-MAX_UMAP_POINTS = 150
+MAX_PLOT_POINTS = 150
 
 st.set_page_config(
     page_title="XAI Paper Assistant",
@@ -71,11 +71,11 @@ def load_all():
     rag.ensure_papers()
     index, chroma_collection = rag.build_or_load_index()
 
-    # --- Fetch a capped sample of embeddings for UMAP ---
-    # We never need the full corpus in RAM — MAX_UMAP_POINTS is enough
+    # --- Fetch a capped sample of embeddings for the PCA plot ---
+    # We never need the full corpus in RAM — MAX_PLOT_POINTS is enough
     # for a representative visualisation.
     total = chroma_collection.count()
-    fetch_n = min(total, MAX_UMAP_POINTS)
+    fetch_n = min(total, MAX_PLOT_POINTS)
 
     sample = chroma_collection.get(
         include=["embeddings", "documents", "metadatas"],
@@ -83,18 +83,18 @@ def load_all():
     )
 
     embeddings = np.array(sample["embeddings"])
-    umap_docs = sample["documents"]
-    umap_meta = sample["metadatas"]
+    plot_docs = sample["documents"]
+    plot_meta = sample["metadatas"]
 
-    # --- Fit UMAP on the capped sample ---
-    with st.spinner("Fitting UMAP projection…"):
-        reducer, coords_2d = build_umap_projection(embeddings)
+    # --- Fit PCA on the capped sample ---
+    with st.spinner("Fitting PCA projection…"):
+        reducer, coords_2d = build_pca_projection(embeddings)
 
-    return index, st_model, reducer, coords_2d, umap_docs, umap_meta
+    return index, st_model, reducer, coords_2d, plot_docs, plot_meta
 
 
 try:
-    index, st_model, umap_reducer, coords_2d, umap_docs, umap_meta = load_all()
+    index, st_model, pca_reducer, coords_2d, plot_docs, plot_meta = load_all()
 except FileNotFoundError as e:
     st.error(str(e))
     st.stop()
@@ -110,9 +110,9 @@ with st.sidebar:
     show_heatmap = st.toggle("Sentence heatmap", value=True)
     show_keywords = st.toggle("Keyword overlap", value=True)
     st.divider()
-    sources = sorted({m.get("file_name", "?") for m in umap_meta if m})
+    sources = sorted({m.get("file_name", "?") for m in plot_meta if m})
     st.caption("Sources:\n" + "\n".join(f"· {s}" for s in sources))
-    st.caption(f"Showing {len(umap_docs)} of index chunks in UMAP")
+    st.caption(f"Showing {len(plot_docs)} of index chunks in PCA")
 
 
 # ---------------------------------------------------------------------------
@@ -127,13 +127,13 @@ with left:
         placeholder="How does CRP differ from standard LRP?",
     )
 
-# Idle state — show UMAP without a query point
+# Idle state — show PCA without a query point
 if not query:
     with right:
         fig = go.Figure()
-        unique_sources = sorted({m.get("file_name", "?") for m in umap_meta if m})
+        unique_sources = sorted({m.get("file_name", "?") for m in plot_meta if m})
         for src in unique_sources:
-            idxs = [i for i, m in enumerate(umap_meta) if m and m.get("file_name") == src]
+            idxs = [i for i, m in enumerate(plot_meta) if m and m.get("file_name") == src]
             if not idxs:
                 continue
             fig.add_trace(go.Scatter(
@@ -142,12 +142,12 @@ if not query:
                 mode="markers",
                 marker=dict(size=5, opacity=0.4),
                 name=src,
-                text=[umap_docs[i][:80] + "…" for i in idxs],
+                text=[plot_docs[i][:80] + "…" for i in idxs],
                 hoverinfo="text+name",
             ))
         fig.update_layout(
             height=520,
-            title="Chunk embeddings (UMAP · 2D)",
+            title="Chunk embeddings (PCA · 2D)",
             xaxis=dict(showticklabels=False, title=""),
             yaxis=dict(showticklabels=False, title=""),
             legend=dict(orientation="h", yanchor="bottom", y=1.02),
@@ -164,7 +164,7 @@ if not query:
 
 with st.spinner("Retrieving and generating…"):
     response = rag.query(index, query, top_k=top_k)
-    query_2d = project_query(query, st_model, umap_reducer)
+    query_2d = project_query(query, st_model, pca_reducer)
 
 source_nodes = response.source_nodes
 
@@ -203,19 +203,19 @@ with left:
             else:
                 st.write(node.text)
 
-# --- Right: UMAP ---
+# --- Right: PCA ---
 with right:
     st.subheader("Embedding Space")
 
     retrieved_prefixes = {node.text[:80] for node in source_nodes}
-    is_retrieved = [doc[:80] in retrieved_prefixes for doc in umap_docs]
+    is_retrieved = [doc[:80] in retrieved_prefixes for doc in plot_docs]
 
-    unique_sources = sorted({m.get("file_name", "?") for m in umap_meta if m})
+    unique_sources = sorted({m.get("file_name", "?") for m in plot_meta if m})
     fig = go.Figure()
 
     for src in unique_sources:
         idxs = [
-            i for i, m in enumerate(umap_meta)
+            i for i, m in enumerate(plot_meta)
             if m and m.get("file_name") == src and not is_retrieved[i]
         ]
         if not idxs:
@@ -226,7 +226,7 @@ with right:
             mode="markers",
             marker=dict(size=5, opacity=0.35),
             name=src,
-            text=[umap_docs[i][:80] + "…" for i in idxs],
+            text=[plot_docs[i][:80] + "…" for i in idxs],
             hoverinfo="text+name",
         ))
 
@@ -238,7 +238,7 @@ with right:
             mode="markers",
             marker=dict(size=14, color="orange", line=dict(width=2, color="black")),
             name="Retrieved",
-            text=[umap_docs[i][:80] + "…" for i in ret_idxs],
+            text=[plot_docs[i][:80] + "…" for i in ret_idxs],
             hoverinfo="text+name",
         ))
 
