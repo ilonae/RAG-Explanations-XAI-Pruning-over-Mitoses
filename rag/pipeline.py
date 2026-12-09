@@ -33,8 +33,12 @@ CHROMA_DIR = Path(__file__).parent / "chroma_db"
 COLLECTION_NAME = "xai_papers"
 
 EMBED_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-GROQ_MODEL = "llama-3.1-8b-instant"
-OLLAMA_MODEL = "llama3.2"
+# Groq retired "llama-3.1-8b-instant" on 2026-08-16 (its queries 404). Default
+# to Groq's recommended replacement, and allow overriding via a GROQ_MODEL
+# secret/env var so future model churn needs no code change.
+# See https://console.groq.com/docs/deprecations
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 CHUNK_SIZE = 512
 CHUNK_OVERLAP = 50
 
