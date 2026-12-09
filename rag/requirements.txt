@@ -1,12 +1,33 @@
-llama-index>=0.10.0
-llama-index-vector-stores-chroma>=0.1.0
-llama-index-embeddings-huggingface>=0.2.0
+# Dependencies for the deployed Streamlit app (entrypoint: rag/app.py).
+# Streamlit Community Cloud installs the requirements.txt next to the
+# entrypoint, so THIS file is what the cloud app uses.
+#
+# Memory notes (keeps the app under the Community Cloud RAM cap):
+#   * CPU-only torch (torch==...+cpu) instead of the ~2 GB CUDA wheel that
+#     sentence-transformers would otherwise pull on Linux.
+#   * Specific llama-index-* sub-packages instead of the `llama-index` meta
+#     package (which also drags in OpenAI and other unused integrations).
+#   * chromadb / llama-index-vector-stores-chroma pinned to the versions the
+#     committed rag/chroma_db index was built with, so it loads without a
+#     rebuild. (onnxruntime is intentionally absent: Chroma's default ONNX
+#     embedding function is never used — embeddings come from llama-index.)
+# Ollama is kept for the local LLM fallback; it just isn't reachable from the
+# cloud, so set GROQ_API_KEY in the app's secrets for the deployed app.
+
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch==2.15.0+cpu
+numpy>=1.26,<3
+
+llama-index-core==0.14.26
+llama-index-vector-stores-chroma==0.7.0
+llama-index-embeddings-huggingface==0.9.0
 llama-index-llms-groq>=0.1.0
 llama-index-llms-ollama>=0.1.0
-chromadb>=0.4.0
-sentence-transformers>=2.2.0
-pymupdf>=1.23.0
+chromadb==1.5.9
+
+sentence-transformers==6.3.0
+pymupdf>=1.24,<2.3
 umap-learn>=0.5.0
 plotly>=5.0.0
-streamlit>=1.30.0
-numpy>=1.24.0
+streamlit>=1.37.0

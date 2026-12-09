@@ -1,7 +1,33 @@
+import os
+from pathlib import Path
+
 import pytest
 from sentence_transformers import SentenceTransformer
 
 from fixtures import EVAL_QUERIES, FIXTURE_DOCUMENTS  # noqa: F401 (re-exported for tests)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _nltk_data():
+    """
+    Provision the NLTK corpora llama-index's SentenceSplitter needs
+    (`punkt`/`punkt_tab` tokenizers + `stopwords`) into a PRIVATE directory.
+
+    Newer NLTK refuses to auto-download into llama-index's bundled
+    `_static/nltk_cache` because that directory is world/group-writable on CI
+    runners, which otherwise makes tokenization raise LookupError. Downloading
+    into ~/nltk_data (owner-private, and first on NLTK's search path) avoids it.
+    """
+    import nltk
+
+    data_dir = Path.home() / "nltk_data"
+    data_dir.mkdir(mode=0o700, exist_ok=True)
+    os.environ.setdefault("NLTK_DATA", str(data_dir))
+    if str(data_dir) not in nltk.data.path:
+        nltk.data.path.insert(0, str(data_dir))
+    for pkg in ("stopwords", "punkt", "punkt_tab"):
+        nltk.download(pkg, download_dir=str(data_dir), quiet=True)
+    yield
 
 # Shared embedding model (loaded once)-
 
